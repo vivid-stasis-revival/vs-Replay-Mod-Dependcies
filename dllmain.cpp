@@ -644,7 +644,7 @@ bool LoadPublicKeyFile(const char* utf8Path, CryptoPP::RSAFunction& key, std::st
 
 // 扩展版本：GML 侧据此确认 DLL 是不是回放模块需要的那一版
 func double svc_version() {
-    return 4.0;
+    return 5.0;
 }
 
 // 检查密钥文件能否解析；成功返回空字符串，失败返回原因（UTF-8）
@@ -862,4 +862,195 @@ func const char* open_file_dialog(const char* titleUtf8, const char* patternsUtf
         return KeepString(std::string());
     }
     return KeepString(WideToUtf8(std::wstring(buffer.data())));
+}
+
+
+// ============================================================
+//  文件读写
+//
+//  GameMaker 的文件系统沙盒对 working_directory 的写入重定向在 buffer_save 上不可靠，
+//  而且不允许直接访问存档区的绝对路径（会抛错），所以回放的 .vsr 读写都交给 DLL，
+//  用 Win32 直接开文件。地址参数和 RSA 那几个一样，用 buffer_get_address() 的 double。
+// ============================================================
+
+namespace {
+
+std::string g_fileError;
+
+bool ResolveOpenPath(const char* utf8Path, std::wstring& out) {
+    if (!utf8Path || !*utf8Path) {
+        g_fileError = "path is empty";
+        return false;
+    }
+    std::wstring widePath;
+    if (!Utf8ToWide(utf8Path, widePath)) {
+        g_fileError = "path is not valid UTF-8";
+        return false;
+    }
+    if (!ToExtendedPath(widePath, out)) {
+        g_fileError = std::string("cannot resolve path: ") + utf8Path;
+        return false;
+    }
+    return true;
+}
+
+bool EnsureDirectory(const std::wstring& path) {
+    std::wstring full = path;
+    while (!full.empty() && (full.back() == L'\\' || full.back() == L'/')) full.pop_back();
+    if (full.empty()) {
+        g_fileError = "path is empty";
+        return false;
+    }
+
+    std::wstring current;
+    for (size_t i = 0; i < full.size(); ++i) {
+        current.push_back(full[i]);
+        const wchar_t c = full[i];
+        if ((c == L'\\' || c == L'/') && current.size() > 3) {
+            std::wstring prefix = current;
+            while (!prefix.empty() && (prefix.back() == L'\\' || prefix.back() == L'/')) prefix.pop_back();
+            if (!prefix.empty()) ::CreateDirectoryW(prefix.c_str(), nullptr);
+        }
+    }
+    ::CreateDirectoryW(full.c_str(), nullptr);
+
+    if (::GetFileAttributesW(full.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        const DWORD code = ::GetLastError();
+        g_fileError = "cannot create directory (win32 " + std::to_string(code) + "): " + Win32ErrorText(code);
+        return false;
+    }
+    return true;
+}
+
+} // namespace
+
+// 文件大小（字节）；不存在或打不开返回 -1
+func double svc_file_size(const char* utf8Path) {
+    g_fileError.clear();
+    std::wstring openPath;
+    if (!ResolveOpenPath(utf8Path, openPath)) return -1.0;
+
+    HANDLE file = ::CreateFileW(openPath.c_str(), GENERIC_READ,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        const DWORD code = ::GetLastError();
+        g_fileError = "cannot open file (win32 " + std::to_string(code) + "): " + Win32ErrorText(code);
+        return -1.0;
+    }
+
+    LARGE_INTEGER size{};
+    const bool ok = ::GetFileSizeEx(file, &size) != FALSE;
+    ::CloseHandle(file);
+    if (!ok) {
+        g_fileError = "cannot get file size";
+        return -1.0;
+    }
+    return static_cast<double>(size.QuadPart);
+}
+
+// 把 buffer 的内容写到文件；成功返回 1
+func double svc_write_buffer(const char* utf8Path, double address, double length) {
+    g_fileError.clear();
+    const auto* data = PointerFromReal<const unsigned char>(address);
+    if (!data) {
+        g_fileError = "buffer address is null";
+        return 0.0;
+    }
+    if (!(length > 0.0)) {
+        g_fileError = "buffer is empty";
+        return 0.0;
+    }
+
+    std::wstring openPath;
+    if (!ResolveOpenPath(utf8Path, openPath)) return 0.0;
+
+    HANDLE file = ::CreateFileW(openPath.c_str(), GENERIC_WRITE, 0, nullptr,
+                                CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        const DWORD code = ::GetLastError();
+        g_fileError = "cannot create file (win32 " + std::to_string(code) + "): " + Win32ErrorText(code);
+        return 0.0;
+    }
+
+    size_t left = static_cast<size_t>(length);
+    size_t offset = 0;
+    bool ok = true;
+    while (left > 0) {
+        const DWORD want = static_cast<DWORD>(MinSize(left, 1U << 20));
+        DWORD written = 0;
+        if (!::WriteFile(file, data + offset, want, &written, nullptr) || written == 0) {
+            const DWORD code = ::GetLastError();
+            g_fileError = "cannot write file (win32 " + std::to_string(code) + "): " + Win32ErrorText(code);
+            ok = false;
+            break;
+        }
+        offset += written;
+        left -= written;
+    }
+    ::CloseHandle(file);
+    return ok ? 1.0 : 0.0;
+}
+
+// 读文件到 buffer，返回读到的字节数；失败返回 -1
+func double svc_read_buffer(const char* utf8Path, double address, double capacity) {
+    g_fileError.clear();
+    auto* data = PointerFromReal<unsigned char>(address);
+    if (!data) {
+        g_fileError = "buffer address is null";
+        return -1.0;
+    }
+    if (!(capacity > 0.0)) {
+        g_fileError = "buffer is too small";
+        return -1.0;
+    }
+
+    std::wstring openPath;
+    if (!ResolveOpenPath(utf8Path, openPath)) return -1.0;
+
+    HANDLE file = ::CreateFileW(openPath.c_str(), GENERIC_READ,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        const DWORD code = ::GetLastError();
+        g_fileError = "cannot open file (win32 " + std::to_string(code) + "): " + Win32ErrorText(code);
+        return -1.0;
+    }
+
+    const size_t limit = static_cast<size_t>(capacity);
+    size_t done = 0;
+    bool ok = true;
+    while (done < limit) {
+        DWORD read = 0;
+        const DWORD want = static_cast<DWORD>(MinSize(limit - done, 1U << 20));
+        if (!::ReadFile(file, data + done, want, &read, nullptr)) {
+            const DWORD code = ::GetLastError();
+            g_fileError = "cannot read file (win32 " + std::to_string(code) + "): " + Win32ErrorText(code);
+            ok = false;
+            break;
+        }
+        if (read == 0) break;
+        done += read;
+    }
+    ::CloseHandle(file);
+    return ok ? static_cast<double>(done) : -1.0;
+}
+
+// 递归创建目录；成功（或已存在）返回 1
+func double svc_ensure_dir(const char* utf8Path) {
+    g_fileError.clear();
+    if (!utf8Path || !*utf8Path) {
+        g_fileError = "path is empty";
+        return 0.0;
+    }
+    std::wstring widePath;
+    if (!Utf8ToWide(utf8Path, widePath)) {
+        g_fileError = "path is not valid UTF-8";
+        return 0.0;
+    }
+    return EnsureDirectory(widePath) ? 1.0 : 0.0;
+}
+
+func const char* svc_file_error() {
+    return KeepString(g_fileError);
 }
