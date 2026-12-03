@@ -228,6 +228,35 @@ func const char* sha256_last_error() {
     return KeepString(g_lastError);
 }
 
+// 游戏 exe 的文件名（不含扩展名）。GameMaker 的存档目录就是 %LOCALAPPDATA% 加这个名字。
+std::wstring ExeBaseName() {
+    wchar_t path[MAX_PATH] = {0};
+    const DWORD length = ::GetModuleFileNameW(nullptr, path, MAX_PATH);
+    if (length == 0) return std::wstring();
+
+    std::wstring name(path, length);
+    const size_t slash = name.find_last_of(L"\\/");
+    if (slash != std::wstring::npos) name = name.substr(slash + 1);
+    const size_t dot = name.find_last_of(L'.');
+    if (dot != std::wstring::npos) name = name.substr(0, dot);
+    return name;
+}
+
+// GameMaker 沙盒的存档目录（%LOCALAPPDATA%\<exe 名>\），带结尾反斜杠。
+// 沙盒会把 working_directory 的写入重定向到这里，GML 用它在回放房间定位 Replays/。
+func const char* user_data_dir() {
+    wchar_t buffer[32768] = {0};
+    const DWORD length = ::GetEnvironmentVariableW(L"LOCALAPPDATA", buffer, 32768);
+    if (length == 0) return KeepString(std::string());
+
+    std::wstring dir(buffer, length);
+    if (dir.empty()) return KeepString(std::string());
+    if (dir.back() != L'\\') dir.push_back(L'\\');
+    dir += ExeBaseName();
+    dir.push_back(L'\\');
+    return KeepString(WideToUtf8(dir));
+}
+
 // 当前 UTC 时间的 Windows FILETIME ticks（自 1601-01-01 起的 100ns 数）。
 // 数值约 1.3e17，超过 double 能精确表示的整数上限（2^53），所以用十进制字符串传递，避免精度丢失。
 func const char* ticks_now() {
@@ -615,7 +644,7 @@ bool LoadPublicKeyFile(const char* utf8Path, CryptoPP::RSAFunction& key, std::st
 
 // 扩展版本：GML 侧据此确认 DLL 是不是回放模块需要的那一版
 func double svc_version() {
-    return 3.0;
+    return 4.0;
 }
 
 // 检查密钥文件能否解析；成功返回空字符串，失败返回原因（UTF-8）
