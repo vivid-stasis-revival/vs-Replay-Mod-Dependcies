@@ -254,6 +254,13 @@ namespace {
 
 std::string g_replayError;
 
+// GML 的 external_define 不接受「4 个以上参数里带字符串」的函数，
+// 所以密钥路径单独用 rsa_load_key 传入，加解密只拿 buffer 地址（全是 ty_real）。
+CryptoPP::RSAFunction g_cachedPublicKey;
+CryptoPP::InvertibleRSAFunction g_cachedPrivateKey;
+bool g_cachedHasPublic = false;
+bool g_cachedHasPrivate = false;
+
 // 不用 std::min/std::max：windows.h 的 min/max 宏会和它们打架
 size_t MinSize(size_t a, size_t b) { return (a < b) ? a : b; }
 
@@ -608,7 +615,7 @@ bool LoadPublicKeyFile(const char* utf8Path, CryptoPP::RSAFunction& key, std::st
 
 // 扩展版本：GML 侧据此确认 DLL 是不是回放模块需要的那一版
 func double svc_version() {
-    return 2.0;
+    return 3.0;
 }
 
 // 检查密钥文件能否解析；成功返回空字符串，失败返回原因（UTF-8）
@@ -625,9 +632,12 @@ func const char* rsa_check_key(const char* keyPath, double wantPrivate) {
     return KeepString(std::string());
 }
 
-// 密钥模长（字节），即单个 RSA 块的密文长度；失败返回 0
-func double rsa_key_bytes(const char* keyPath, double wantPrivate) {
+// 载入密钥并缓存，供后面的加解密使用；成功返回 1，失败返回 0
+func double rsa_load_key(const char* keyPath, double wantPrivate) {
     g_replayError.clear();
+    g_cachedHasPublic = false;
+    g_cachedHasPrivate = false;
+
     std::string errorText;
     if (wantPrivate != 0.0) {
         CryptoPP::InvertibleRSAFunction key;
@@ -635,30 +645,44 @@ func double rsa_key_bytes(const char* keyPath, double wantPrivate) {
             g_replayError = errorText;
             return 0.0;
         }
-        return static_cast<double>(key.GetModulus().ByteCount());
+        g_cachedPrivateKey = key;
+        g_cachedPublicKey.Initialize(key.GetModulus(), key.GetPublicExponent());
+        g_cachedHasPrivate = true;
+        g_cachedHasPublic = true;
+        return 1.0;
     }
+
     CryptoPP::RSAFunction key;
     if (!LoadPublicKeyFile(keyPath, key, errorText)) {
         g_replayError = errorText;
         return 0.0;
     }
-    return static_cast<double>(key.GetModulus().ByteCount());
+    g_cachedPublicKey = key;
+    g_cachedHasPublic = true;
+    return 1.0;
+}
+
+// 已载入密钥的模长（字节），即单个 RSA 块的密文长度；没载入返回 0
+func double rsa_key_size() {
+    g_replayError.clear();
+    if (!g_cachedHasPublic) {
+        g_replayError = "no RSA key loaded";
+        return 0.0;
+    }
+    return static_cast<double>(g_cachedPublicKey.GetModulus().ByteCount());
 }
 
 // 分块 RSA 加密：input 与 output 都是 GML buffer 的地址（用 buffer_get_address 取）。
 // 返回写入 output 的字节数；失败返回 -1，原因见 rsa_last_error()。
-func double rsa_encrypt_buffer(double inAddress, double inLength, const char* keyPath,
+func double rsa_encrypt_buffer(double inAddress, double inLength,
                                double outAddress, double outCapacity) {
     g_replayError.clear();
     if (!(inLength > 0.0)) {
         g_replayError = "input buffer is empty";
         return -1.0;
     }
-
-    CryptoPP::RSAFunction publicKey;
-    std::string errorText;
-    if (!LoadPublicKeyFile(keyPath, publicKey, errorText)) {
-        g_replayError = errorText;
+    if (!g_cachedHasPublic) {
+        g_replayError = "no RSA key loaded";
         return -1.0;
     }
 
@@ -671,7 +695,7 @@ func double rsa_encrypt_buffer(double inAddress, double inLength, const char* ke
 
     const size_t inputLength = static_cast<size_t>(inLength);
     try {
-        CryptoPP::RSAES_PKCS1v15_Encryptor encryptor(publicKey);
+        CryptoPP::RSAES_PKCS1v15_Encryptor encryptor(g_cachedPublicKey);
         const size_t blockSize = encryptor.FixedCiphertextLength();
         const size_t maxPlain = encryptor.FixedMaxPlaintextLength();
         if (blockSize == 0 || maxPlain == 0) {
@@ -703,18 +727,15 @@ func double rsa_encrypt_buffer(double inAddress, double inLength, const char* ke
 }
 
 // 分块 RSA 解密：输入必须是 blockSize 的整数倍。返回写入 output 的明文字节数；失败返回 -1。
-func double rsa_decrypt_buffer(double inAddress, double inLength, const char* keyPath,
+func double rsa_decrypt_buffer(double inAddress, double inLength,
                                double outAddress, double outCapacity) {
     g_replayError.clear();
     if (!(inLength > 0.0)) {
         g_replayError = "input buffer is empty";
         return -1.0;
     }
-
-    CryptoPP::InvertibleRSAFunction privateKey;
-    std::string errorText;
-    if (!LoadPrivateKeyFile(keyPath, privateKey, errorText)) {
-        g_replayError = errorText;
+    if (!g_cachedHasPrivate) {
+        g_replayError = "no RSA private key loaded";
         return -1.0;
     }
 
@@ -727,7 +748,7 @@ func double rsa_decrypt_buffer(double inAddress, double inLength, const char* ke
 
     const size_t inputLength = static_cast<size_t>(inLength);
     try {
-        CryptoPP::RSAES_PKCS1v15_Decryptor decryptor(privateKey);
+        CryptoPP::RSAES_PKCS1v15_Decryptor decryptor(g_cachedPrivateKey);
         const size_t blockSize = decryptor.FixedCiphertextLength();
         const size_t maxPlain = decryptor.FixedMaxPlaintextLength();
         if (blockSize == 0 || maxPlain == 0) {
