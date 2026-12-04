@@ -12,9 +12,6 @@
 #include "asn.h"
 #include "base64.h"
 
-#include <commdlg.h>
-#pragma comment(lib, "Comdlg32.lib")
-
 BOOL APIENTRY DllMain( HMODULE hModule,
                        DWORD  ul_reason_for_call,
                        LPVOID lpReserved
@@ -615,7 +612,7 @@ bool LoadPublicKeyFile(const char* utf8Path, CryptoPP::RSAFunction& key, std::st
 
 // 扩展版本：GML 侧据此确认 DLL 是不是回放模块需要的那一版
 func double svc_version() {
-    return 6.0;
+    return 7.0;
 }
 
 // 检查密钥文件能否解析；成功返回空字符串，失败返回原因（UTF-8）
@@ -793,48 +790,4 @@ func double rsa_decrypt_buffer(double inAddress, double inLength,
 
 func const char* rsa_last_error() {
     return KeepString(g_replayError);
-}
-
-// 弹出的 Windows 文件选择框；patterns 用分号分隔（如 "*.vsr;*.bin"）。
-// 取消选择返回空字符串（不是错误），失败时原因见 rsa_last_error()。
-func const char* open_file_dialog(const char* titleUtf8, const char* patternsUtf8, const char* initialDirUtf8) {
-    g_replayError.clear();
-
-    std::wstring title, patterns, initialDir;
-    if (titleUtf8 && *titleUtf8) Utf8ToWide(titleUtf8, title);
-    if (patternsUtf8 && *patternsUtf8) Utf8ToWide(patternsUtf8, patterns);
-    if (initialDirUtf8 && *initialDirUtf8) Utf8ToWide(initialDirUtf8, initialDir);
-
-    std::wstring filter;
-    filter.append(L"Supported files");
-    filter.push_back(L'\0');
-    filter.append(patterns.empty() ? L"*.*" : patterns);
-    filter.push_back(L'\0');
-    filter.append(L"All files (*.*)");
-    filter.push_back(L'\0');
-    filter.append(L"*.*");
-    filter.push_back(L'\0');
-    filter.push_back(L'\0');
-
-    std::vector<wchar_t> buffer(32768, L'\0');
-
-    OPENFILENAMEW dialog{};
-    dialog.lStructSize = sizeof(dialog);
-    dialog.hwndOwner = ::GetActiveWindow();
-    if (!dialog.hwndOwner) dialog.hwndOwner = ::GetForegroundWindow();
-    dialog.lpstrFilter = filter.c_str();
-    dialog.lpstrFile = buffer.data();
-    dialog.nMaxFile = static_cast<DWORD>(buffer.size());
-    dialog.lpstrTitle = title.empty() ? nullptr : title.c_str();
-    dialog.lpstrInitialDir = initialDir.empty() ? nullptr : initialDir.c_str();
-    dialog.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER | OFN_DONTADDTORECENT;
-
-    if (!::GetOpenFileNameW(&dialog)) {
-        const DWORD code = ::CommDlgExtendedError();
-        if (code != 0) {
-            g_replayError = "file dialog failed (code " + std::to_string(code) + ")";
-        }
-        return KeepString(std::string());
-    }
-    return KeepString(WideToUtf8(std::wstring(buffer.data())));
 }
